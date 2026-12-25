@@ -1,2 +1,6 @@
 data/raw/
 __pycache__/
+checkpoints/
+*.pt
+*.pth
+outputs/
