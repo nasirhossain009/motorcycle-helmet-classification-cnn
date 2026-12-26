@@ -15,69 +15,24 @@ from pathlib import Path
 
 import cv2
 import numpy as np
-from PIL import Image
 
 from dataset import build_index, split_index
+from near_copy import LINK_CACHE, OrbCache, load_gray, thumbnail_vectors
+
+CHECK_INLIERS = 40  # deliberately lower than the grouping threshold, so the check is independent
 
 DEFAULT_DATA_ROOT = Path("data/raw/Helmet Wearing Image Dataset/Correct way/Correct way")
 
-THUMB = 32
-TOP_K = 10
 MIN_INLIERS = 12
-
-
-def load_gray(path: Path, max_side: int = 256) -> np.ndarray:
-    img = Image.open(path).convert("L")
-    scale = max_side / max(img.size)
-    if scale < 1:
-        img = img.resize((round(img.width * scale), round(img.height * scale)), Image.BILINEAR)
-    return np.asarray(img, dtype=np.uint8)
-
-
-def thumbnail_vectors(gray_list) -> np.ndarray:
-    """Zero-mean, unit-norm thumbnails, so a dot product is the correlation."""
-    vecs = np.stack([cv2.resize(g, (THUMB, THUMB), interpolation=cv2.INTER_AREA).ravel()
-                     for g in gray_list]).astype(np.float32)
-    vecs -= vecs.mean(axis=1, keepdims=True)
-    vecs /= np.linalg.norm(vecs, axis=1, keepdims=True) + 1e-8
-    return vecs
-
-
-class OrbCache:
-    """Computes ORB descriptors once per image and reuses them."""
-
-    def __init__(self):
-        self.orb = cv2.ORB_create(nfeatures=500)
-        self.matcher = cv2.BFMatcher(cv2.NORM_HAMMING)
-        self.cache = {}
-
-    def get(self, path: Path):
-        if path not in self.cache:
-            kp, desc = self.orb.detectAndCompute(load_gray(path), None)
-            self.cache[path] = (kp, desc)
-        return self.cache[path]
-
-    def inliers(self, a: Path, b: Path) -> int:
-        kp_a, des_a = self.get(a)
-        kp_b, des_b = self.get(b)
-        if des_a is None or des_b is None or len(des_a) < 2 or len(des_b) < 2:
-            return 0
-        matches = self.matcher.knnMatch(des_a, des_b, k=2)
-        good = [m for m, n in (p for p in matches if len(p) == 2) if m.distance < 0.75 * n.distance]
-        if len(good) < 4:
-            return 0
-        src = np.float32([kp_a[m.queryIdx].pt for m in good]).reshape(-1, 1, 2)
-        dst = np.float32([kp_b[m.trainIdx].pt for m in good]).reshape(-1, 1, 2)
-        _, mask = cv2.estimateAffinePartial2D(src, dst, method=cv2.RANSAC, ransacReprojThreshold=5.0)
-        return 0 if mask is None else int(mask.sum())
+TOP_K = 50
 
 
 def check(query_items, train_items, orb: OrbCache, name: str):
     print(f"\nChecking {name}: {len(query_items)} images against {len(train_items)} training images")
     train_paths = [p for p, _ in train_items]
-    train_vecs = thumbnail_vectors([load_gray(p, max_side=THUMB * 4) for p in train_paths])
+    train_vecs = thumbnail_vectors(train_paths)
     query_paths = [p for p, _ in query_items]
-    query_vecs = thumbnail_vectors([load_gray(p, max_side=THUMB * 4) for p in query_paths])
+    query_vecs = thumbnail_vectors(query_paths)
 
     sims = query_vecs @ train_vecs.T
     top = np.argsort(-sims, axis=1)[:, :TOP_K]
@@ -89,7 +44,7 @@ def check(query_items, train_items, orb: OrbCache, name: str):
             n = orb.inliers(q, train_paths[ti])
             if n > best_inliers:
                 best_inliers, best_train = n, train_paths[ti]
-        if best_inliers >= MIN_INLIERS:
+        if best_inliers >= CHECK_INLIERS:
             flagged.append({"query": str(q), "train_match": str(best_train), "inliers": best_inliers})
 
     pct = 100 * len(flagged) / len(query_paths)
@@ -104,6 +59,8 @@ def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("--data-root", type=Path, default=DEFAULT_DATA_ROOT)
     parser.add_argument("--seed", type=int, default=42)
+    parser.add_argument("--save-links", action="store_true",
+                        help="save flagged copy pairs so the next build_groups call merges them")
     args = parser.parse_args()
 
     splits = split_index(build_index(args.data_root), seed=args.seed)
@@ -112,6 +69,19 @@ def main() -> None:
         "validation_vs_train": check(splits["val"], splits["train"], orb, "validation"),
         "test_vs_train": check(splits["test"], splits["train"], orb, "test"),
     }
+
+    if args.save_links:
+        links = json.loads(LINK_CACHE.read_text()) if LINK_CACHE.exists() else []
+        seen = {(a, b) for a, b, _ in links}
+        for r in report.values():
+            for m in r["matches"]:
+                pair = (m["query"], m["train_match"])
+                if pair not in seen:
+                    links.append([m["query"], m["train_match"], m["inliers"]])
+                    seen.add(pair)
+        LINK_CACHE.parent.mkdir(exist_ok=True)
+        LINK_CACHE.write_text(json.dumps(links))
+        print(f"Saved {len(links)} extra copy links to {LINK_CACHE}. Rerun train.py to rebuild the splits.")
 
     Path("results").mkdir(exist_ok=True)
     with open("results/leakage_check.json", "w") as f:
